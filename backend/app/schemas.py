@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from typing import List, Optional
+from typing import List, Optional, Dict
 from pydantic import AnyUrl, BaseModel, HttpUrl, Field, validator
 
 
@@ -34,6 +34,11 @@ class ScrapeRequest(BaseModel):
             raise ValueError("date_to must be after date_from")
         return v
 
+class Relationship(BaseModel):
+    source: str
+    target: str
+    type: str  # "conflict" or "alliance"
+    verb: str
 
 class Article(BaseModel):
     source: str
@@ -45,6 +50,9 @@ class Article(BaseModel):
     loc: List[str]
     values: List[str]
     context: List[str]
+    sentiment : Dict[str, float] = {}
+    relationships: List[Relationship] = []
+    county: Optional[str] = None
 
 
 class ScrapeResponse(BaseModel):

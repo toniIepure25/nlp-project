@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timedelta, time
+from datetime import datetime, timedelta, time, date
 from typing import List, Optional, Dict
 
 import dateparser
@@ -7,6 +7,11 @@ import requests
 from bs4 import BeautifulSoup
 import xml.etree.ElementTree as ET
 
+from .sentiment import SentimentService
+from .relationships import RelationshipExtractor
+from .geo import resolve_location
+
+# --- DATE PARSING HELPERS ---
 
 def try_parse_date(card_item, url_link: str) -> Optional[datetime]:
     """Aggressively searches card and URL for a publish date, including time when present."""
@@ -17,7 +22,7 @@ def try_parse_date(card_item, url_link: str) -> Optional[datetime]:
         return dt.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
 
     try:
-        # 1) Prefer explicit <time datetime="..."></time> used by hotnews.ro listings
+        # 1) Prefer explicit <time datetime="..."></time>
         time_tag = card_item.find("time")
         if time_tag and time_tag.has_attr("datetime"):
             try:
@@ -101,29 +106,6 @@ def try_parse_date_from_url(url_link: str) -> Optional[datetime]:
     return None
 
 
-def parse_short_ro_date(card_item) -> Optional[datetime]:
-    try:
-        text = card_item.get_text(" ", strip=True)
-        short_match = re.search(
-            r"(\d{1,2})\s+(ian|feb|mar|apr|mai|iun|iul|aug|sep|oct|nov|dec)\.?",
-            text,
-            re.IGNORECASE,
-        )
-        if short_match:
-            day = short_match.group(1)
-            month_str = short_match.group(2)
-            current_year = datetime.now().year
-            date_str = f"{day} {month_str} {current_year}"
-            parsed = dateparser.parse(date_str, languages=["ro"])
-            if parsed and parsed > datetime.now() + timedelta(days=2):
-                date_str = f"{day} {month_str} {current_year - 1}"
-                parsed = dateparser.parse(date_str, languages=["ro"])
-            return parsed
-    except Exception:
-        pass
-    return None
-
-
 def _normalize_link(base_url: str, link: str) -> Optional[str]:
     """Ensure links have an absolute https scheme for pydantic validation."""
     if link.startswith("//"):
@@ -185,11 +167,16 @@ def _fetch_rss(source_url: str) -> List[Dict]:
     return articles
 
 
-def scrape_generic(base_url: str, max_pages: int = 3) -> List[Dict]:
+def scrape_generic(base_url: str, max_pages: int = 3, stop_date: date = None) -> List[Dict]:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     all_articles: List[Dict] = []
 
-    for page_num in range(1, max_pages + 1):
+    # INTELLIGENT DIGGING:
+    # If a stop_date is provided, we dig deeper (e.g. 35 pages) to find old news.
+    # If no date is provided, we default to the quick scan (max_pages).
+    effective_max_pages = 35 if stop_date else max_pages
+
+    for page_num in range(1, effective_max_pages + 1):
         if page_num == 1:
             current_url = base_url
         elif "digi24.ro" in base_url:
@@ -200,14 +187,18 @@ def scrape_generic(base_url: str, max_pages: int = 3) -> List[Dict]:
             current_url = f"{base_url}/page/{page_num}"
 
         try:
-            response = requests.get(current_url, headers=headers, timeout=5)
+            print(f"Scraping {current_url} ...")
+            response = requests.get(current_url, headers=headers, timeout=10)
             soup = BeautifulSoup(response.content, "html.parser")
             cards = []
             cards.extend(soup.find_all("article"))
             cards.extend(
                 soup.find_all("div", class_=re.compile(r"(post-review|post-card|entry-content|articol-card)"))
             )
+            # Safe limit per page
             cards = cards[:40]
+
+            page_articles = []
 
             for card in cards:
                 link_tag = card.find("a")
@@ -223,59 +214,47 @@ def scrape_generic(base_url: str, max_pages: int = 3) -> List[Dict]:
                     raw_link = link_tag["href"]
                     link = _normalize_link(base_url, raw_link)
 
-                    if link and len(title) > 25:
+                    if link and len(title) > 20:
                         pub_date = try_parse_date(card, link)
+                        
+                        # Fallback for date
                         if pub_date is None:
                             url_date = try_parse_date_from_url(link)
                             if url_date:
                                 pub_date = url_date
                                 source_label = f"{base_url.split('/')[2]} (URL Date)"
                             else:
-                                # Skip if we can't determine a publish date to avoid misleading "now" timestamps
-                                continue
+                                continue # Skip if no date found, to ensure data quality
                         else:
                             source_label = base_url.split("/")[2]
 
                         if not any(a["link"] == link for a in all_articles):
-                            all_articles.append(
-                                {
-                                    "source": source_label,
-                                    "headline": title,
-                                    "link": link,
-                                    "date": pub_date,
-                                }
-                            )
-
-            # Fallback: if nothing collected yet, try link-based extraction with date-in-URL
-            if not all_articles:
-                anchors = soup.find_all("a", href=True)
-                for a in anchors:
-                    href = a["href"]
-                    link = _normalize_link(base_url, href)
-                    if not link:
-                        continue
-                    # Require date pattern in URL
-                    url_date = try_parse_date_from_url(link)
-                    if not url_date:
-                        continue
-                    title = a.get_text(" ", strip=True)
-                    if len(title) < 20:
-                        # fall back to slug words
-                        parts = [p for p in re.split(r"[-/]+", link) if p.isalpha()]
-                        title = " ".join(parts[-6:]).title()
-                    if len(title) < 20:
-                        continue
-                    if not any(x["link"] == link for x in all_articles):
-                        all_articles.append(
-                            {
-                                "source": base_url.split("/")[2],
+                            art_obj = {
+                                "source": source_label,
                                 "headline": title,
                                 "link": link,
-                                "date": url_date,
+                                "date": pub_date,
                             }
-                        )
+                            all_articles.append(art_obj)
+                            page_articles.append(art_obj)
 
-        except Exception:
+            # --- INTELLIGENT STOP LOGIC ---
+            # If we are looking for history (stop_date set)
+            if page_articles and stop_date:
+                # Find the oldest article on this page
+                min_date_on_page = min(a["date"] for a in page_articles).date()
+                
+                # If we have reached a date OLDER than the user's "From" date, we can stop scraping this site.
+                if min_date_on_page < stop_date:
+                    print(f"Reached limit for {base_url} ({min_date_on_page} < {stop_date}). Stopping.")
+                    break
+            
+            # If no articles found on this page (captcha, layout change, or end of feed), stop.
+            if not page_articles and page_num > 1:
+                break
+
+        except Exception as e:
+            print(f"Error on {current_url}: {e}")
             continue
 
     return all_articles
@@ -301,22 +280,50 @@ def analyze_headline(nlp, text: str) -> Dict[str, List[str]]:
     return meta
 
 
-def run_pipeline(nlp, sources: List[str], max_pages: int = 3) -> List[Dict]:
+def run_pipeline(nlp, sources: List[str], max_pages: int = 3, stop_date: date = None) -> List[Dict]:
+    sentiment_service = SentimentService()
+    rel_extractor = RelationshipExtractor()
+    
     all_articles: List[Dict] = []
 
     for site in sources:
-        # Try RSS first (more stable), then supplement with HTML scrape for extras
+        # 1. Fetch RSS (Fast, usually recent items)
         rss_news = _fetch_rss(site)
         news = list(rss_news)
 
-        html_news = scrape_generic(site, max_pages=max_pages)
+        # 2. Fetch HTML (Deep history, now supports date-aware digging)
+        html_news = scrape_generic(site, max_pages=max_pages, stop_date=stop_date)
+        
         if html_news:
             for art in html_news:
                 if not any(a.get("link") == art.get("link") for a in news):
                     news.append(art)
 
+        # 3. Process Intelligence Layers
         for article in news:
+            # A. NER
             meta = analyze_headline(nlp, article["headline"])
-            all_articles.append({**article, **meta})
+            
+            # B. Sentiment
+            entity_sentiments = {}
+            targets = meta.get("person", []) + meta.get("org", [])
+            for entity in targets:
+                score = sentiment_service.get_entity_sentiment(article["headline"], entity)
+                if score != 0:                    
+                    entity_sentiments[entity] = round(score, 2)
+
+            # C. Relationship Extraction (Alliance/Conflict)
+            relationships = rel_extractor.analyze_interactions(article["headline"], meta)
+            
+            # D. Geo-Location Resolution
+            county_code = resolve_location(meta.get("loc", []))
+
+            all_articles.append({
+                **article, 
+                **meta, 
+                "sentiment": entity_sentiments,
+                "relationships": relationships,
+                "county": county_code
+            })
 
     return all_articles

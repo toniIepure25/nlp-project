@@ -7,3 +7,4 @@ pydantic==2.6.4
 pydantic-settings==2.2.1
 transformers==4.35.2
 torch>=2.1.0
+spacy==3.7.2

@@ -29,15 +29,26 @@ def health():
 def scrape(payload: ScrapeRequest):
     settings = get_settings()
     sources = [str(u) for u in (payload.sources or settings.default_sources)]
+    
+    # max_pages is used as a baseline, but payload.date_from will trigger deep scraping
     max_pages = payload.max_pages or 3
+    
     try:
         nlp = get_ner_pipeline()
-        articles_raw = run_pipeline(nlp, sources=sources, max_pages=max_pages)
+        
+        # Pass the date_from filter as the 'stop_date' to enable deep digging
+        articles_raw = run_pipeline(
+            nlp, 
+            sources=sources, 
+            max_pages=max_pages, 
+            stop_date=payload.date_from
+        )
+        
     except Exception as exc:
         logger.exception("scrape_failed")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    # Date filtering if provided
+    # Final filtering pass (redundant safety check)
     filtered = []
     for art in articles_raw:
         if payload.date_from or payload.date_to:
@@ -59,6 +70,9 @@ def scrape(payload: ScrapeRequest):
             loc=a.get("loc", []),
             values=a.get("values", []),
             context=a.get("context", []),
+            sentiment=a.get("sentiment", {}),
+            relationships=a.get("relationships", []),
+            county=a.get("county"),
         )
         for a in filtered
     ]
